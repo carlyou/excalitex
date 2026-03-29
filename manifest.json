@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "ExcaliTeX",
+  "version": "1.0.0",
+  "description": "LaTeX rendering for Excalidraw — type $$...$$, get beautiful math",
+  "content_scripts": [
+    {
+      "matches": ["https://excalidraw.com/*"],
+      "js": ["src/content.js"],
+      "css": ["styles/excalitex.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "src/excalidraw-bridge.js",
+        "vendor/katex/katex.min.js",
+        "vendor/katex/katex.min.css",
+        "vendor/katex/fonts/*"
+      ],
+      "matches": ["https://excalidraw.com/*"]
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
