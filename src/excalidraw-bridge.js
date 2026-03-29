@@ -45,7 +45,8 @@
       isDeleted: e.isDeleted,
     }));
     const theme = a.state?.theme || "light";
-    return { elements, theme };
+    const selectedIds = Object.keys(a.state?.selectedElementIds || {});
+    return { elements, theme, selectedIds };
   }
 
   function updateScene(payload) {
@@ -54,10 +55,18 @@
 
     const existing = a.scene.getElementsIncludingDeleted();
 
-    // Mark text elements for deletion
+    // Mark elements for deletion (must bump version or Excalidraw ignores it)
     const deleteSet = new Set(payload.deleteIds || []);
     const updated = existing.map((e) => {
-      if (deleteSet.has(e.id)) return { ...e, isDeleted: true };
+      if (deleteSet.has(e.id)) {
+        return {
+          ...e,
+          isDeleted: true,
+          version: (e.version || 0) + 1,
+          versionNonce: Math.floor(Math.random() * 2147483647),
+          updated: Date.now(),
+        };
+      }
       return e;
     });
 
@@ -73,7 +82,7 @@
       );
     }
 
-    // Add new image elements
+    // Add new elements
     if (payload.newElements && payload.newElements.length > 0) {
       updated.push(...payload.newElements);
     }

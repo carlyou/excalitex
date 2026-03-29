@@ -6,7 +6,7 @@
   "content_scripts": [
     {
       "matches": ["https://excalidraw.com/*"],
-      "js": ["src/content.js"],
+      "js": ["vendor/katex/katex.min.js", "src/content.js"],
       "css": ["styles/excalitex.css"],
       "run_at": "document_idle"
     }

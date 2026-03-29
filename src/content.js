@@ -2,11 +2,12 @@
 (function () {
   "use strict";
 
-  const KATEX_PATTERN = /\$\$(.+?)\$\$/gs;
-  let katexCSS = null; // preprocessed CSS with inlined fonts
+  // Use a function to create fresh regex each time (avoids lastIndex state bugs)
+  const mkPattern = () => /\$\$(.+?)\$\$/gs;
+  let katexCSS = null;
   let requestId = 0;
+  let rendering = false; // lock to prevent concurrent renders
   const pendingRequests = new Map();
-  const renderMap = new Map(); // textId -> { imageId, fileId, latexHash }
 
   // ── Bridge Communication ──────────────────────────────────────────
 
@@ -43,82 +44,87 @@
   // ── KaTeX Setup ───────────────────────────────────────────────────
 
   async function loadKaTeX() {
-    // Inject KaTeX script into page
-    const s = document.createElement("script");
-    s.src = chrome.runtime.getURL("vendor/katex/katex.min.js");
-    document.head.appendChild(s);
-    await new Promise((r) => (s.onload = r));
-
-    // Preprocess CSS with inlined fonts
     const cssURL = chrome.runtime.getURL("vendor/katex/katex.min.css");
     let css = await (await fetch(cssURL)).text();
-
-    // Replace font URLs with absolute chrome-extension URLs
     const fontsBase = chrome.runtime.getURL("vendor/katex/fonts/");
     css = css.replace(/url\(fonts\//g, `url(${fontsBase}`);
-
     katexCSS = css;
     console.log("[ExcaliTeX] KaTeX loaded, CSS preprocessed");
   }
 
-  // ── LaTeX Rendering Pipeline ──────────────────────────────────────
+  // ── LaTeX Parsing ─────────────────────────────────────────────────
 
-  function extractLatex(text) {
-    const blocks = [];
+  function hasLatex(text) {
+    return mkPattern().test(text);
+  }
+
+  function parseSegments(text) {
+    const segments = [];
+    let lastIndex = 0;
+    const re = mkPattern();
     let match;
-    KATEX_PATTERN.lastIndex = 0;
-    while ((match = KATEX_PATTERN.exec(text)) !== null) {
-      blocks.push(match[1].trim());
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        segments.push({ type: "text", content: text.slice(lastIndex, match.index) });
+      }
+      segments.push({ type: "latex", content: match[1].trim() });
+      lastIndex = match.index + match[0].length;
     }
-    return blocks;
+    if (lastIndex < text.length) {
+      segments.push({ type: "text", content: text.slice(lastIndex) });
+    }
+    return segments;
   }
 
-  function hashString(str) {
-    let h = 0;
-    for (let i = 0; i < str.length; i++) {
-      h = ((h << 5) - h + str.charCodeAt(i)) | 0;
-    }
-    return h.toString(36);
+  // ── Rendering Pipeline ────────────────────────────────────────────
+
+  function renderSegmentsToHTML(segments, textColor) {
+    return segments
+      .map((seg) => {
+        if (seg.type === "latex") {
+          return katex.renderToString(seg.content, {
+            throwOnError: false,
+            displayMode: segments.length === 1,
+            output: "html",
+          });
+        }
+        const escaped = seg.content
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/\n/g, "<br/>");
+        return `<span style="font-family:Virgil,Segoe UI Emoji,system-ui,sans-serif;font-size:20px;">${escaped}</span>`;
+      })
+      .join("");
   }
 
-  async function renderLatexToPNG(latex, theme = "light") {
+  async function renderToPNG(segments, theme = "light") {
     const textColor = theme === "dark" ? "#e5e5e5" : "#1e1e1e";
+    const html = renderSegmentsToHTML(segments, textColor);
 
-    // Render KaTeX HTML via page context
-    const html = window.katex.renderToString(latex, {
-      throwOnError: false,
-      displayMode: true,
-      output: "html",
-    });
-
-    // Measure dimensions using a hidden container
     const measure = document.createElement("div");
     measure.style.cssText =
       "position:absolute;left:-9999px;top:-9999px;visibility:hidden;";
-    measure.innerHTML = `<style>${katexCSS}</style><div style="color:${textColor};font-size:20px;display:inline-block;">${html}</div>`;
+    measure.innerHTML = `<style>${katexCSS}</style>
+      <div style="color:${textColor};font-size:20px;display:inline-block;max-width:800px;">${html}</div>`;
     document.body.appendChild(measure);
-    const inner = measure.querySelector("div > div") || measure.querySelector(".katex");
-    const rect = inner
-      ? inner.getBoundingClientRect()
-      : { width: 200, height: 40 };
-    const w = Math.ceil(rect.width) + 8;
-    const h = Math.ceil(rect.height) + 8;
+    const inner = measure.querySelector("div > div");
+    const rect = inner ? inner.getBoundingClientRect() : { width: 200, height: 40 };
+    const w = Math.ceil(rect.width) + 12;
+    const h = Math.ceil(rect.height) + 12;
     document.body.removeChild(measure);
 
     const scale = 3;
-
-    // Build self-contained SVG
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w * scale}" height="${h * scale}">
       <foreignObject width="100%" height="100%">
         <div xmlns="http://www.w3.org/1999/xhtml" style="transform:scale(${scale});transform-origin:top left;width:${w}px;height:${h}px;">
           <style>${katexCSS}</style>
-          <div style="color:${textColor};font-size:20px;display:inline-block;padding:4px;">${html}</div>
+          <div style="color:${textColor};font-size:20px;display:inline-block;padding:6px;max-width:800px;">${html}</div>
         </div>
       </foreignObject>
     </svg>`;
 
-    const svgURL =
-      "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    const svgURL = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
 
     return new Promise((resolve, reject) => {
       const img = new Image();
@@ -128,11 +134,7 @@
         canvas.height = h * scale;
         const ctx = canvas.getContext("2d");
         ctx.drawImage(img, 0, 0);
-        resolve({
-          dataURL: canvas.toDataURL("image/png"),
-          width: w,
-          height: h,
-        });
+        resolve({ dataURL: canvas.toDataURL("image/png"), width: w, height: h });
       };
       img.onerror = (e) => reject(new Error("SVG render failed: " + e));
       img.src = svgURL;
@@ -147,133 +149,155 @@
       .join("");
   }
 
-  function createImageElement(source, fileId, width, height, latex) {
+  function createImageElement(source, fileId, width, height, sourceText) {
     return {
       type: "image",
       id: generateId(),
-      fileId: fileId,
-      status: "saved",
-      x: source.x,
-      y: source.y,
-      width: width,
-      height: height,
+      fileId, status: "saved",
+      x: source.x, y: source.y, width, height,
       scale: [1, 1],
       angle: source.angle || 0,
       groupIds: source.groupIds || [],
       frameId: source.frameId || null,
-      boundElements: null,
-      isDeleted: false,
-      fillStyle: "hachure",
-      strokeWidth: 1,
-      strokeStyle: "solid",
-      roughness: 0,
-      opacity: 100,
-      strokeColor: "transparent",
-      backgroundColor: "transparent",
+      boundElements: null, isDeleted: false,
+      fillStyle: "hachure", strokeWidth: 1, strokeStyle: "solid",
+      roughness: 0, opacity: 100,
+      strokeColor: "transparent", backgroundColor: "transparent",
       roundness: null,
       seed: Math.floor(Math.random() * 2147483647),
-      version: 1,
-      versionNonce: Math.floor(Math.random() * 2147483647),
-      updated: Date.now(),
-      locked: false,
-      link: null,
-      customData: {
-        excalitex: true,
-        sourceTextId: source.id,
-        latex: "$$" + latex + "$$",
-      },
+      version: 1, versionNonce: Math.floor(Math.random() * 2147483647),
+      updated: Date.now(), locked: false, link: null,
+      customData: { excalitex: true, sourceText },
     };
   }
 
-  // ── Main Pipeline ─────────────────────────────────────────────────
+  function createTextElement(sourceText, x, y) {
+    // Use generous width so Excalidraw doesn't truncate display
+    // Excalidraw will auto-resize on first interaction
+    const lines = sourceText.split("\n");
+    const maxLineLen = Math.max(...lines.map((l) => l.length));
+    return {
+      type: "text", id: generateId(),
+      x, y, width: maxLineLen * 12 + 20, height: lines.length * 25 + 10,
+      text: sourceText, originalText: sourceText,
+      fontSize: 20, fontFamily: 1,
+      textAlign: "left", verticalAlign: "top",
+      containerId: null, lineHeight: 1.25, autoResize: true,
+      angle: 0, groupIds: [], frameId: null,
+      boundElements: null, isDeleted: false,
+      fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid",
+      roughness: 1, opacity: 100,
+      strokeColor: "#1e1e1e", backgroundColor: "transparent",
+      roundness: null,
+      seed: Math.floor(Math.random() * 2147483647),
+      version: 1, versionNonce: Math.floor(Math.random() * 2147483647),
+      updated: Date.now(), locked: false, link: null,
+    };
+  }
 
-  async function scanAndRender() {
-    const data = await sendBridge("GET_ELEMENTS");
-    if (!data || !data.elements) {
-      console.log("[ExcaliTeX] No elements found");
+  // ── Restore: image → editable text ────────────────────────────────
+
+  async function restoreSelected(elements, selectedIds) {
+    const selected = elements.filter((e) => selectedIds.includes(e.id));
+    const excalitexImages = selected.filter(
+      (e) => e.type === "image" && e.customData?.excalitex
+    );
+
+    if (excalitexImages.length === 0) return false;
+
+    const deleteIds = [];
+    const newElements = [];
+
+    for (const img of excalitexImages) {
+      deleteIds.push(img.id);
+      newElements.push(createTextElement(img.customData.sourceText, img.x, img.y));
+    }
+
+    await sendBridge("UPDATE_SCENE", { deleteIds, newElements, files: [] });
+    showToast(`Restored ${excalitexImages.length} to editable text`);
+    return true;
+  }
+
+  // ── Render: text → image ──────────────────────────────────────────
+
+  async function renderTexts(elements, theme) {
+    // Find text elements containing $$...$$
+    // Use originalText (preserves full source) with text as fallback
+    const getText = (e) => e.originalText || e.text || "";
+
+    const candidates = elements.filter(
+      (e) => e.type === "text" && !e.isDeleted && !e.containerId && hasLatex(getText(e))
+    );
+
+    if (candidates.length === 0) {
+      showToast("No $$...$$ text found");
       return;
     }
 
-    const { elements, theme } = data;
-    const textElements = elements.filter(
-      (e) => e.type === "text" && !e.isDeleted && !e.containerId
+    // Check which texts already have a corresponding ExcaliTeX image (avoid duplicates)
+    const existingImages = elements.filter(
+      (e) => e.type === "image" && e.customData?.excalitex
     );
+    const renderedSources = new Set(existingImages.map((e) => e.customData.sourceText));
+
+    const toRender = candidates.filter((el) => !renderedSources.has(getText(el)));
+
+    if (toRender.length === 0) {
+      showToast("All equations already rendered");
+      return;
+    }
 
     let rendered = 0;
-
-    for (const el of textElements) {
-      const blocks = extractLatex(el.text || "");
-      if (blocks.length === 0) continue;
-
-      const hash = hashString(blocks.join("|"));
-      const existing = renderMap.get(el.id);
-      if (existing && existing.latexHash === hash) continue;
-
-      // If re-rendering, delete the old image
-      const deleteIds = [];
-      if (existing) deleteIds.push(existing.imageId);
-
+    for (const el of toRender) {
+      const src = getText(el);
       try {
-        // Render first block (support single equation per element for now)
-        const latex = blocks.join("\\\\[0.5em]"); // stack multiple blocks
-        const { dataURL, width, height } = await renderLatexToPNG(
-          latex,
-          theme
-        );
-
+        const segments = parseSegments(src);
+        const { dataURL, width, height } = await renderToPNG(segments, theme);
         const fileId = generateId();
-        const imgEl = createImageElement(el, fileId, width, height, latex);
-
-        deleteIds.push(el.id);
+        const imgEl = createImageElement(el, fileId, width, height, src);
 
         const result = await sendBridge("UPDATE_SCENE", {
-          deleteIds,
+          deleteIds: [el.id],
           newElements: [imgEl],
           files: [{ id: fileId, dataURL, mimeType: "image/png" }],
         });
 
-        if (result?.success) {
-          renderMap.set(el.id, {
-            imageId: imgEl.id,
-            fileId,
-            latexHash: hash,
-          });
-          rendered++;
-        }
+        if (result?.success) rendered++;
       } catch (err) {
-        console.error("[ExcaliTeX] Render failed for:", blocks, err);
+        console.error("[ExcaliTeX] Render failed for:", src, err);
       }
     }
 
-    if (rendered > 0) showToast(`Rendered ${rendered} equation${rendered > 1 ? "s" : ""}`);
+    if (rendered > 0)
+      showToast(`Rendered ${rendered} equation${rendered > 1 ? "s" : ""}`);
   }
 
-  // ── Text Edit Detection ───────────────────────────────────────────
+  // ── Main action (Ctrl+Shift+L / TeX button) ──────────────────────
 
-  function watchTextEdits() {
-    let editing = false;
-    const observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        // Detect Excalidraw's WYSIWYG textarea appearing
-        for (const node of m.addedNodes) {
-          if (
-            node.nodeName === "TEXTAREA" &&
-            node.closest &&
-            node.closest(".excalidraw")
-          ) {
-            editing = true;
-          }
-        }
-        // Detect textarea removal = text committed
-        for (const node of m.removedNodes) {
-          if (node.nodeName === "TEXTAREA" && editing) {
-            editing = false;
-            setTimeout(scanAndRender, 200);
-          }
-        }
+  async function handleAction() {
+    if (rendering) return;
+    rendering = true;
+
+    try {
+      const data = await sendBridge("GET_ELEMENTS");
+      if (!data || !data.elements) {
+        showToast("Could not read Excalidraw scene");
+        return;
       }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
+
+      const { elements, theme, selectedIds } = data;
+
+      // If ExcaliTeX images are selected → restore to text
+      if (selectedIds && selectedIds.length > 0) {
+        const restored = await restoreSelected(elements, selectedIds);
+        if (restored) return;
+      }
+
+      // Otherwise → render $$...$$ texts
+      await renderTexts(elements, theme);
+    } finally {
+      rendering = false;
+    }
   }
 
   // ── UI ────────────────────────────────────────────────────────────
@@ -281,9 +305,9 @@
   function createToolbarButton() {
     const btn = document.createElement("button");
     btn.className = "excalitex-btn";
-    btn.title = "Render LaTeX (Ctrl+Shift+L)";
+    btn.title = "Render LaTeX / Restore selected (Ctrl+Shift+L)";
     btn.textContent = "TeX";
-    btn.addEventListener("click", scanAndRender);
+    btn.addEventListener("click", handleAction);
     document.body.appendChild(btn);
   }
 
@@ -303,7 +327,7 @@
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "L") {
         e.preventDefault();
-        scanAndRender();
+        handleAction();
       }
     });
   }
@@ -311,7 +335,6 @@
   // ── Init ──────────────────────────────────────────────────────────
 
   async function init() {
-    // Wait for Excalidraw to load
     await new Promise((resolve) => {
       const check = () =>
         document.querySelector(".excalidraw") ? resolve() : setTimeout(check, 500);
@@ -319,12 +342,13 @@
     });
 
     injectBridge();
-    await new Promise((r) => setTimeout(r, 500)); // let bridge initialize
+    await new Promise((r) => setTimeout(r, 500));
     await loadKaTeX();
-    watchTextEdits();
     createToolbarButton();
     registerShortcut();
-    console.log("[ExcaliTeX] Ready — type $$...$$ in any text element");
+    console.log(
+      "[ExcaliTeX] Ready — type $$...$$ then press Ctrl+Shift+L to render. Select image + Ctrl+Shift+L to restore."
+    );
   }
 
   init();
